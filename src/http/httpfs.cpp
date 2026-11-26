@@ -167,7 +167,7 @@ private:
 		}
 		auto db = FileOpener::TryGetDatabase(opener);
 		auto aliases = db ? S3UrlScheme::GetAliasPrefixes(db->config) : vector<string>();
-		return S3UrlScheme::TryMatch(info->file_path, aliases).has_value();
+		return S3UrlScheme::TryMatch(info->file.path, aliases).has_value();
 	}
 
 	unique_ptr<KeyValueSecretReader> CreateSettingsReader() {
@@ -318,14 +318,14 @@ unique_ptr<HTTPFileHandle> HTTPFileSystem::CreateHandle(const OpenFileInfo &file
                                                         optional_ptr<FileOpener> opener) {
 	D_ASSERT(flags.Compression() == FileCompressionType::UNCOMPRESSED);
 
-	FileOpenerInfo info;
-	info.file_path = file.path;
+	FileOpenerInfo info(file);
 
 	auto request_session = HTTPRequestSession::Create(opener, info);
 
 	auto secret_manager = FileOpener::TryGetSecretManager(opener);
 	auto transaction = FileOpener::TryGetCatalogTransaction(opener);
-	if (secret_manager && transaction) {
+	string secret_name;
+	if (secret_manager && transaction && !(file.extended_info && file.extended_info->TryGetSecretName(secret_name))) {
 		auto secret_match = secret_manager->LookupSecret(*transaction, file.path, "bearer");
 
 		if (secret_match.HasMatch()) {
@@ -1327,9 +1327,9 @@ void HTTPFileHandle::InitializeRequestState(const OpenFileInfo &file, optional_p
 	if (!snapshot_params.state) {
 		snapshot_params.state = make_shared_ptr<HTTPState>();
 	}
-	request_session->TryPublish(captured.snapshot, CreateRequestSnapshot(snapshot_params));
-	auto request_snapshot = request_session->Capture().snapshot;
-	file_state = request_snapshot->Params().state->GetFileState(path);
+	auto publication = request_session->TryPublish(captured.snapshot, CreateRequestSnapshot(snapshot_params));
+	auto &http_state = *publication.current.snapshot->Params().state;
+	file_state = http_state.GetFileState(path);
 
 	if (opener) {
 		InitializeLogger(*opener);
