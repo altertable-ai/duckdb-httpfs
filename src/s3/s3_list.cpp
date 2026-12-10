@@ -143,10 +143,6 @@ S3GlobResult::S3GlobResult(S3FileSystem &fs_p, const string &glob_pattern_p, opt
                            const S3AuthResolveOptions &options, shared_ptr<GlobDirectoryFilter> directory_filter_p)
     : LazyMultiFileList(FileOpener::TryGetClientContext(opener)), fs(fs_p), glob_pattern(glob_pattern_p),
       opener(opener), directory_filter(std::move(directory_filter_p)) {
-	if (directory_filter) {
-		// only a listing that goes prefix by prefix can skip prefixes
-		glob_type = GlobType::HIERARCHICAL;
-	}
 	if (!opener) {
 		throw InternalException("Cannot S3 Glob without FileOpener");
 	}
@@ -182,6 +178,10 @@ S3GlobResult::S3GlobResult(S3FileSystem &fs_p, const string &glob_pattern_p, opt
 	}
 
 	shared_path = parsed_glob_url.substr(0, first_wildcard_pos);
+	if (directory_filter) {
+		// only a listing that goes prefix by prefix can skip prefixes
+		glob_type = GlobType::HIERARCHICAL;
+	}
 
 	request_session = S3RequestExecutor::CreateSession(opener, info.file, s3_auth_params);
 }
