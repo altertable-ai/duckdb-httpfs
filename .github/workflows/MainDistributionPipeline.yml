@@ -17,7 +17,7 @@ jobs:
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
     with:
       extension_name: httpfs
-      duckdb_version: 550062bbdecfe524f994666d64dab3d46130d6c9
+      duckdb_version: d358a9a7e519b20276c5006377f0f5c485e7d664
       ci_tools_version: v2.0-cyanoptera
 
   code-quality:
@@ -25,7 +25,7 @@ jobs:
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_code_quality.yml@v2.0-cyanoptera
     with:
       extension_name: httpfs
-      duckdb_version: 550062bbdecfe524f994666d64dab3d46130d6c9
+      duckdb_version: d358a9a7e519b20276c5006377f0f5c485e7d664
       ci_tools_version: v2.0-cyanoptera
       extra_toolchains: 'python3'
       format_checks: 'format'
