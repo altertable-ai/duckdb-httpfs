@@ -62,7 +62,7 @@ enum GlobType { HIERARCHICAL, LISTING, UNKNOWN };
 struct S3GlobResult : public LazyMultiFileList {
 public:
 	S3GlobResult(S3FileSystem &fs_p, const string &path, optional_ptr<FileOpener> opener,
-	             const S3AuthResolveOptions &options);
+	             const S3AuthResolveOptions &options, shared_ptr<GlobDirectoryFilter> directory_filter = nullptr);
 
 protected:
 	bool ExpandNextPath() const override;
@@ -114,6 +114,8 @@ private:
 	//! Additive-increase/multiplicative-decrease bound on concurrent prefix listings, driven by throttling.
 	mutable idx_t list_window = 0;
 	mutable GlobType glob_type {UNKNOWN};
+	//! (Optional) The prefixes the glob can skip
+	shared_ptr<GlobDirectoryFilter> directory_filter;
 };
 
 class S3GlobResult::ListPrefixTask : public BaseExecutorTask {
@@ -138,9 +140,13 @@ private:
 };
 
 S3GlobResult::S3GlobResult(S3FileSystem &fs_p, const string &glob_pattern_p, optional_ptr<FileOpener> opener,
-                           const S3AuthResolveOptions &options)
+                           const S3AuthResolveOptions &options, shared_ptr<GlobDirectoryFilter> directory_filter_p)
     : LazyMultiFileList(FileOpener::TryGetClientContext(opener)), fs(fs_p), glob_pattern(glob_pattern_p),
-      opener(opener) {
+      opener(opener), directory_filter(std::move(directory_filter_p)) {
+	if (directory_filter) {
+		// only a listing that goes prefix by prefix can skip prefixes
+		glob_type = GlobType::HIERARCHICAL;
+	}
 	if (!opener) {
 		throw InternalException("Cannot S3 Glob without FileOpener");
 	}
@@ -234,6 +240,10 @@ vector<S3GlobResult::Entry> S3GlobResult::ConvertPage(const S3ListObjectsV2Resul
 		auto key_splits = StringUtil::Split(path, "/");
 		if (Match(key_splits.begin(), key_splits.end(), pattern_splits.begin(), pattern_splits.end(),
 		          S3GlobMatchMode::PREFIX)) {
+			if (directory_filter && !directory_filter->MayContainMatches(parsed_s3_url->GetPrefix() +
+			                                                             parsed_s3_url->GetBucket() + "/" + path)) {
+				continue;
+			}
 			page.push_back({OpenFileInfo(std::move(path)), make_uniq<Prefix>()});
 		}
 	}
@@ -441,7 +451,8 @@ void S3GlobResult::AppendMatchingFiles(idx_t count) const {
 
 unique_ptr<MultiFileList> S3FileSystem::GlobFilesExtended(const string &path, const FileGlobInput &input,
                                                           optional_ptr<FileOpener> opener) {
-	return make_uniq<S3GlobResult>(*this, path, opener, S3AuthResolveOptions::ForOperation(opener));
+	return make_uniq<S3GlobResult>(*this, path, opener, S3AuthResolveOptions::ForOperation(opener),
+	                               input.directory_filter);
 }
 
 bool S3FileSystem::ListFilesExtended(const string &directory, const std::function<void(OpenFileInfo &info)> &callback,
