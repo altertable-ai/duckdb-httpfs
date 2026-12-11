@@ -1,0 +1,434 @@
+#include "catch.hpp"
+
+#include "http/http_test_helper.hpp"
+#include "http/httpfs.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
+
+#include <atomic>
+#include <thread>
+
+namespace duckdb {
+
+TEST_CASE("HTTP file options select a named secret over path and bearer secrets", "[httpfs][file_credentials]") {
+	MockS3Server server {MockS3ServerConfig()};
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0);
+	HTTPTestHelper::RequireQueryOk(con, "CREATE SECRET by_path (TYPE http, SCOPE '" + server.HTTPPath() +
+	                                        "', BEARER_TOKEN 'path-token')");
+	HTTPTestHelper::RequireQueryOk(
+	    con, "CREATE SECRET selected (TYPE http, SCOPE 'http://', BEARER_TOKEN 'selected-token')");
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto &manager = SecretManager::Get(*con.context);
+	SecretType bearer_type;
+	bearer_type.name = "bearer";
+	bearer_type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
+	bearer_type.default_provider = "config";
+	manager.RegisterSecretType(bearer_type);
+	auto legacy_secret =
+	    make_uniq<KeyValueSecret>(vector<string> {server.HTTPPath()}, "bearer", "config", "legacy_bearer");
+	legacy_secret->secret_map["token"] = Value("legacy-token");
+	manager.RegisterSecret(CatalogTransaction::GetSystemCatalogTransaction(*con.context), std::move(legacy_secret),
+	                       OnCreateConflict::ERROR_ON_CONFLICT, SecretPersistType::TRANSACTION);
+	OpenFileInfo file(server.HTTPPath());
+	file.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+	file.extended_info->options[ExtendedOpenFileInfo::SECRET_OPTION] = Value("selected");
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto handle = fs.OpenFile(file, FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto outcome = HTTPTestHelper::TryReadHandle(con, *handle, 0, 1);
+	INFO(outcome.error);
+	REQUIRE_FALSE(outcome.failed);
+	auto observations = server.Observations();
+	REQUIRE_FALSE(observations.empty());
+	for (auto &observation : observations) {
+		REQUIRE(MockS3HeaderValues(observation, "Authorization") == vector<string> {"Bearer selected-token"});
+	}
+}
+
+namespace {
+
+static void RunPersistentShortRead() {
+	static constexpr idx_t READ_OFFSET = 113;
+	static constexpr idx_t READ_LENGTH = 1024;
+	const string expected_range = "bytes=113-1136";
+
+	MockS3ServerConfig config;
+	config.object.data = string(8192, 'x');
+	config.range.behavior = MockS3RangeBehavior::TRUNCATE_TRANSFER;
+	config.range.behavior_requests = 4;
+	config.range.truncated_bytes = 17;
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 3);
+
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto outcome = HTTPTestHelper::TryReadRange(con, server.HTTPPath(), READ_OFFSET, READ_LENGTH);
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	INFO(outcome.error);
+	REQUIRE(outcome.failed);
+	REQUIRE_FALSE(outcome.internal_error);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 206, expected_range) == 4);
+}
+
+static void RunTransientShortRead() {
+	static constexpr idx_t READ_OFFSET = 113;
+	static constexpr idx_t READ_LENGTH = 1024;
+	const string expected_range = "bytes=113-1136";
+
+	MockS3ServerConfig config;
+	config.object.data = string(8192, 'x');
+	config.range.behavior = MockS3RangeBehavior::TRUNCATE_TRANSFER;
+	config.range.behavior_requests = 1;
+	config.range.truncated_bytes = 17;
+	auto expected = config.object.data.substr(READ_OFFSET, READ_LENGTH);
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 1);
+
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto actual = HTTPTestHelper::ReadRange(con, server.HTTPPath(), READ_OFFSET, READ_LENGTH);
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+	REQUIRE(actual == expected);
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 206, expected_range) == 2);
+}
+
+static void RunSuccessfulShortResponse() {
+	static constexpr idx_t READ_OFFSET = 113;
+	static constexpr idx_t READ_LENGTH = 1024;
+	const string expected_range = "bytes=113-1136";
+
+	MockS3ServerConfig config;
+	config.object.data = string(8192, 'x');
+	config.range.behavior = MockS3RangeBehavior::SHORT_SUCCESS;
+	config.range.behavior_requests = 1;
+	config.range.truncated_bytes = 17;
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0);
+
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto outcome = HTTPTestHelper::TryReadRange(con, server.HTTPPath(), READ_OFFSET, READ_LENGTH);
+	HTTPTestHelper::RequireQueryOk(con, "ROLLBACK");
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	INFO(outcome.error);
+	REQUIRE(outcome.failed);
+	REQUIRE_FALSE(outcome.internal_error);
+	REQUIRE(outcome.error.find("Short read for HTTP GET") != string::npos);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 206, expected_range) == 1);
+}
+
+static void RunParallelRangeHeaderRelease(const string &client_implementation) {
+	MockS3ServerConfig config;
+	config.object.data = string(8192, 'x');
+	config.range.advertise = false;
+	config.range.block_first_body_until_second = true;
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0, client_implementation);
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto first_handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	auto second_handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+
+	std::atomic<bool> start {false};
+	HTTPReadOutcome first_outcome;
+	HTTPReadOutcome second_outcome;
+	std::thread first_reader([&]() {
+		while (!start.load()) {
+			std::this_thread::yield();
+		}
+		first_outcome = HTTPTestHelper::TryReadHandle(con, *first_handle, 0, 1024);
+	});
+	std::thread second_reader([&]() {
+		while (!start.load()) {
+			std::this_thread::yield();
+		}
+		second_outcome = HTTPTestHelper::TryReadHandle(con, *second_handle, 1024, 1024);
+	});
+	start = true;
+	first_reader.join();
+	second_reader.join();
+
+	auto observations = server.Observations();
+	INFO(first_outcome.error);
+	INFO(second_outcome.error);
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE_FALSE(first_outcome.failed);
+	REQUIRE_FALSE(second_outcome.failed);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 206, "bytes=0-1023") == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 206, "bytes=1024-2047") == 1);
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+}
+
+static void RunFullDownloadSingleFlight(const string &client_implementation, bool shared_handle) {
+	static constexpr idx_t READ_LENGTH = 1024;
+	const vector<idx_t> offsets {0, 2048, 4096, 6144};
+
+	MockS3ServerConfig config;
+	config.object.data.resize(8192);
+	for (idx_t i = 0; i < config.object.data.size(); i++) {
+		config.object.data[i] = NumericCast<char>('a' + (i % 26));
+	}
+	const auto expected_data = config.object.data;
+	config.range.advertise = false;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	config.full_get.block_until_released = true;
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0, client_implementation);
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	const auto flags =
+	    FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO | FileFlags::FILE_FLAGS_PARALLEL_ACCESS;
+	vector<unique_ptr<FileHandle>> handles;
+	const auto handle_count = shared_handle ? 1 : offsets.size();
+	for (idx_t i = 0; i < handle_count; i++) {
+		handles.push_back(fs.OpenFile(server.HTTPPath(), flags));
+	}
+
+	std::atomic<bool> start {false};
+	vector<HTTPReadOutcome> outcomes(offsets.size());
+	vector<std::thread> readers;
+	for (idx_t i = 0; i < offsets.size(); i++) {
+		readers.emplace_back([&, i]() {
+			while (!start.load()) {
+				std::this_thread::yield();
+			}
+			auto &handle = shared_handle ? *handles[0] : *handles[i];
+			outcomes[i] = HTTPTestHelper::TryReadHandle(con, handle, offsets[i], READ_LENGTH);
+		});
+	}
+	start = true;
+	const auto full_get_started = server.WaitForFullGet();
+	server.ReleaseFullGet();
+	for (auto &reader : readers) {
+		reader.join();
+	}
+
+	REQUIRE(full_get_started);
+	for (idx_t i = 0; i < outcomes.size(); i++) {
+		INFO(outcomes[i].error);
+		REQUIRE_FALSE(outcomes[i].failed);
+		REQUIRE(outcomes[i].data == expected_data.substr(offsets[i], READ_LENGTH));
+	}
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(HTTPTestHelper::CountRangeRequests(observations, 200) == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200) == 1);
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+}
+
+} // namespace
+
+TEST_CASE("HTTP range reads reject truncated response bodies", "[httpfs][short-read]") {
+	SECTION("persistent transfer truncation exhausts retries") {
+		RunPersistentShortRead();
+	}
+	SECTION("transient transfer truncation is replaced by a complete retry") {
+		RunTransientShortRead();
+	}
+	SECTION("a cleanly terminated short response is rejected") {
+		RunSuccessfulShortResponse();
+	}
+}
+
+TEST_CASE("HTTP range readers resume after the first response headers", "[httpfs][range-probe]") {
+	SECTION("curl") {
+		RunParallelRangeHeaderRelease("curl");
+	}
+	SECTION("httplib") {
+		RunParallelRangeHeaderRelease("httplib");
+	}
+}
+
+TEST_CASE("HTTP full-download fallback is single-flight", "[httpfs][full-download][range-probe]") {
+	SECTION("curl with separate handles") {
+		RunFullDownloadSingleFlight("curl", false);
+	}
+	SECTION("curl with a shared handle") {
+		RunFullDownloadSingleFlight("curl", true);
+	}
+	SECTION("httplib with separate handles") {
+		RunFullDownloadSingleFlight("httplib", false);
+	}
+	SECTION("httplib with a shared handle") {
+		RunFullDownloadSingleFlight("httplib", true);
+	}
+}
+
+TEST_CASE("HTTP cached downloads retain an existing handle's ETag condition", "[httpfs][full-download][etag]") {
+	for (const string client : {"curl", "httplib"}) {
+		MockS3ServerConfig config;
+		config.metadata.response_headers = {{"Cache-Control", "no-store"}};
+		MockS3Server server(std::move(config));
+		DuckDB db(nullptr);
+		Connection con(db);
+		HTTPTestHelper::Configure(db, con, 0, client);
+		HTTPTestHelper::RequireQueryOk(con, "BEGIN");
+		auto &fs = FileSystem::GetFileSystem(*con.context);
+		const auto flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO;
+		auto new_handle = fs.OpenFile(server.HTTPPath(), flags);
+		OpenFileInfo info(server.HTTPPath());
+		info.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+		info.extended_info->options["last_modified"] = Value::TIMESTAMP(timestamp_t(0));
+		info.extended_info->options["file_size"] = Value::UBIGINT(server.ObjectData().size());
+		info.extended_info->options["etag"] = "\"older-etag\"";
+		auto old_handle = fs.OpenFile(info, flags);
+		auto &new_http = new_handle->Cast<HTTPFileHandle>();
+		bool write_cache = false;
+		new_handle->file_system.Cast<HTTPFileSystem>().FullDownload(new_http, new_http.GetReadConfig(), write_cache);
+		string data(5, '?');
+		REQUIRE_THROWS_WITH(old_handle->Read(QueryContext(*con.context), &data[0], data.size(), 0),
+		                    Catch::Contains("do not match the version"));
+		REQUIRE(data == "?????");
+		REQUIRE(old_handle->Cast<HTTPFileHandle>().etag == "\"older-etag\"");
+		new_handle->Read(QueryContext(*con.context), &data[0], data.size(), 0);
+		REQUIRE(data == server.ObjectData().substr(0, data.size()));
+		HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+	}
+}
+
+TEST_CASE("HTTP cached downloads accept absent GET ETags", "[httpfs][full-download][etag]") {
+	for (const string client : {"curl", "httplib"}) {
+		for (const auto behavior : {MockS3ETagBehavior::OMIT, MockS3ETagBehavior::EMPTY}) {
+			CAPTURE(client, behavior);
+			MockS3ServerConfig config;
+			config.object.data = "old bytes";
+			config.metadata.etag = "W/\"same\"";
+			config.metadata.get_etag_behavior = behavior;
+			MockS3Server server(std::move(config));
+			DuckDB db(nullptr);
+			Connection con(db);
+			HTTPTestHelper::Configure(db, con, 0, client);
+			HTTPTestHelper::RequireQueryOk(con, "SET force_download_threshold=1024");
+			HTTPTestHelper::RequireQueryOk(con, "BEGIN");
+			auto &fs = FileSystem::GetFileSystem(*con.context);
+			auto handle = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+			auto &hfh = handle->Cast<HTTPFileHandle>();
+			REQUIRE(hfh.etag == "W/\"same\"");
+			REQUIRE(hfh.GetReadConfig().condition.type == HTTPReadConditionType::NONE);
+			auto outcome = HTTPTestHelper::TryReadHandle(con, *handle, 0, server.ObjectData().size());
+			INFO(outcome.error);
+			REQUIRE_FALSE(outcome.failed);
+			REQUIRE(outcome.data == server.ObjectData());
+			bool write_cache = false;
+			auto cached =
+			    handle->file_system.Cast<HTTPFileSystem>().FullDownload(hfh, hfh.GetReadConfig(), write_cache);
+			REQUIRE(cached->GetMetadata().etag.empty());
+			REQUIRE(hfh.etag == "W/\"same\"");
+			auto observations = server.Observations();
+			REQUIRE(HTTPTestHelper::CountRequests(observations, "HEAD", 200) == 1);
+			REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200) == 1);
+			HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+		}
+	}
+}
+
+TEST_CASE("HTTP CSV auto-detection reads data when HEAD reports zero bytes", "[httpfs][full-download][issue-5924]") {
+	for (const string client : {"curl", "httplib"}) {
+		for (const bool chunked : {false, true}) {
+			CAPTURE(client, chunked);
+			MockS3ServerConfig config;
+			config.object.key = "stock-exchanges";
+			config.object.data = "csvbase_row_id,Continent,Country,Name,MIC,Last changed\n"
+			                     "1,Africa,Lesotho,HYBSE,,2019-03-25\n"
+			                     "2,Asia,Kazakhstan,Astana International Financial Centre,AIXK,2018-11-18\n"
+			                     "3,Western Europe,Germany,Börse Berlin,XBER,2017-08-16\n"
+			                     "4,Asia,\"Korea, Republic of\",Korea Exchange,XKRX,2017-08-16\n";
+			// Regression for duckdb/duckdb#5924: sniff the downloaded CSV even when HEAD reports no data.
+			config.metadata.head_content_length = 0;
+			config.range.advertise = false;
+			config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+			config.full_get.chunked = chunked;
+			MockS3Server server(std::move(config));
+
+			DuckDB db(nullptr);
+			Connection con(db);
+			HTTPTestHelper::Configure(db, con, 0, client);
+			HTTPTestHelper::RequireQueryOk(con, "SET force_download_threshold=0");
+			auto result = con.Query("SELECT * FROM read_csv_auto('" + server.HTTPPath() + "')");
+			REQUIRE(result);
+			INFO((result->HasError() ? result->GetError() : string()));
+			REQUIRE_FALSE(result->HasError());
+			auto expected = con.Query(
+			    "SELECT * FROM (VALUES "
+			    "(1::BIGINT, 'Africa', 'Lesotho', 'HYBSE', NULL, DATE '2019-03-25'), "
+			    "(2, 'Asia', 'Kazakhstan', 'Astana International Financial Centre', 'AIXK', DATE '2018-11-18'), "
+			    "(3, 'Western Europe', 'Germany', 'Börse Berlin', 'XBER', DATE '2017-08-16'), "
+			    "(4, 'Asia', 'Korea, Republic of', 'Korea Exchange', 'XKRX', DATE '2017-08-16')"
+			    ") AS expected(csvbase_row_id, Continent, Country, Name, MIC, \"Last changed\")");
+			REQUIRE(expected);
+			REQUIRE_FALSE(expected->HasError());
+			REQUIRE(result->Equals(*expected));
+
+			const auto observations = server.Observations();
+			INFO(MockS3DescribeObservations(observations));
+			REQUIRE(HTTPTestHelper::CountRequests(observations, "HEAD", 200) == 1);
+			REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200) == 1);
+		}
+	}
+}
+
+TEST_CASE("HTTP full-download fallback rejects HEAD and GET length mismatches", "[httpfs][full-download][issue-354]") {
+	MockS3ServerConfig config;
+	config.object.data = "AB";
+	config.metadata.head_content_length = 3;
+	config.range.behavior = MockS3RangeBehavior::IGNORE_RANGE;
+	MockS3Server server(std::move(config));
+
+	DuckDB db(nullptr);
+	Connection con(db);
+	HTTPTestHelper::Configure(db, con, 0);
+	HTTPTestHelper::RequireQueryOk(con, "SET enable_http_metadata_cache=true");
+
+	HTTPTestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	auto initial_outcome = HTTPTestHelper::TryReadRange(con, server.HTTPPath(), 0, 1);
+	auto observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	INFO(initial_outcome.error);
+	REQUIRE(initial_outcome.failed);
+	REQUIRE_FALSE(initial_outcome.internal_error);
+	REQUIRE(initial_outcome.error.find("size reported by HEAD") != string::npos);
+	REQUIRE(initial_outcome.error.find("full GET downloaded") != string::npos);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "HEAD", 200) == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200, "bytes=0-0") == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200) == 1);
+
+	auto &fs = FileSystem::GetFileSystem(*con.context);
+	auto reopened = fs.OpenFile(server.HTTPPath(), FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_DIRECT_IO);
+	REQUIRE(reopened->Cast<HTTPFileHandle>().etag == "\"httpfs-refresh-test-etag\"");
+	auto reopened_outcome = HTTPTestHelper::TryReadHandle(con, *reopened, 0, 1);
+	INFO(reopened_outcome.error);
+	REQUIRE(reopened_outcome.failed);
+	REQUIRE_FALSE(reopened_outcome.internal_error);
+
+	observations = server.Observations();
+	INFO(MockS3DescribeObservations(observations));
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "HEAD", 200) == 1);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200, "bytes=0-0") == 2);
+	REQUIRE(HTTPTestHelper::CountRequests(observations, "GET", 200) == 2);
+	HTTPTestHelper::RequireQueryOk(con, "SELECT 42");
+
+	HTTPTestHelper::RequireQueryOk(con, "SET force_download=true");
+	REQUIRE(HTTPTestHelper::ReadRange(con, server.HTTPPath(), 0, 2) == "AB");
+	HTTPTestHelper::RequireQueryOk(con, "COMMIT");
+}
+
+} // namespace duckdb
