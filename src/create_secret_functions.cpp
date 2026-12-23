@@ -69,7 +69,7 @@ private:
 			S3AuthURLParams::ParseStyle(url_style);
 			secret->secret_map[Identifier(name)] = std::move(url_style);
 		} else if (name == "use_ssl" || name == "verify_ssl" || name == "url_compatibility_mode" ||
-		           name == "requester_pays") {
+		           name == "requester_pays" || name == "read_only") {
 			SetBooleanOption(name, value);
 		} else if (name == "refresh") {
 			SetRefresh(value);
@@ -218,6 +218,8 @@ void CreateS3SecretFunctions::SetBaseNamedParams(CreateSecretFunction &function,
 	function.named_parameters["kms_key_id"] = LogicalType::VARCHAR;
 	function.named_parameters["url_compatibility_mode"] = LogicalType::BOOLEAN;
 	function.named_parameters["requester_pays"] = LogicalType::BOOLEAN;
+	// Refuse writes, removals and uploads to the secret's paths, whatever its credentials allow
+	function.named_parameters["read_only"] = LogicalType::BOOLEAN;
 
 	// Whether a secret refresh attempt should be made when the secret appears to be incorrect
 	function.named_parameters["refresh"] = LogicalType::VARCHAR;

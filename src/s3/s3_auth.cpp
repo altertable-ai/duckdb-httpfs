@@ -164,6 +164,8 @@ S3AuthConfig S3AuthResolver::ReadConfig(S3KeyValueReader &secret_reader, const s
 	secret_reader.TryGetSecretKeysOrSetting("url_compatibility_mode", "s3_url_compatibility_mode",
 	                                        "s3_url_compatibility_mode", config.compatibility_mode);
 	secret_reader.TryGetSecretKeyOrSetting("requester_pays", "s3_requester_pays", request_options.requester_pays);
+	// a secret key only: a setting would let a session turn it off
+	secret_reader.TryGetSecretKey("read_only", config.read_only);
 
 	string endpoint;
 	auto endpoint_result = secret_reader.TryGetSecretKeyOrSetting("endpoint", "s3_endpoint", endpoint);
@@ -285,6 +287,7 @@ S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_pat
 	S3AuthParams result;
 	result.provider = S3Provider::Resolve(std::move(config.route), endpoint);
 	result.credentials = std::move(credentials);
+	result.read_only = config.read_only;
 	result.url = {std::move(endpoint),       config.endpoint_mode,     style,
 	              config.compatibility_mode, config.endpoint_from_url, config.enable_deprecated_url_parameters,
 	              config.use_global_endpoint};
@@ -317,9 +320,15 @@ S3AuthParams S3AuthParams::WithRegion(string region) const {
 	return result;
 }
 
+void S3AuthParams::CheckWritable(const string &path) const {
+	if (read_only) {
+		throw PermissionException("Cannot write to \"%s\": its secret is READ_ONLY", path);
+	}
+}
+
 bool S3AuthParams::operator==(const S3AuthParams &other) const {
-	return provider == other.provider && credentials == other.credentials && url == other.url &&
-	       request_options == other.request_options;
+	return provider == other.provider && credentials == other.credentials && read_only == other.read_only &&
+	       url == other.url && request_options == other.request_options;
 }
 
 S3KeyValueReader::S3KeyValueReader(FileOpener &opener_p, optional_ptr<FileOpenerInfo> info, const char **secret_types,
