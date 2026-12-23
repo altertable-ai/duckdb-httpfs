@@ -91,12 +91,13 @@ TEST_CASE("S3 READ_ONLY secrets read but refuse writes and removals", "[httpfs][
 	S3ReadOnlySecretTest::CreateSecret(con, "catalog_secret", "s3://refresh-bucket/catalog/", server, true);
 
 	const string path = "s3://refresh-bucket/catalog/object.bin";
-	REQUIRE(S3ReadOnlySecretTest::ReadAll(con, path) == server.ObjectData());
-
 	auto copy_result = con.Query(StringUtil::Format("COPY (SELECT 42 AS i) TO '%s' (FORMAT csv)", path));
 	REQUIRE(copy_result->HasError());
 	REQUIRE(StringUtil::Contains(copy_result->GetError(), "its secret is READ_ONLY"));
 
+	// the file system looks secrets up in the connection's transaction
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
+	REQUIRE(S3ReadOnlySecretTest::ReadAll(con, path) == server.ObjectData());
 	auto &fs = FileSystem::GetFileSystem(*con.context);
 	REQUIRE(StringUtil::Contains(S3ReadOnlySecretTest::RequireError([&]() { S3ReadOnlySecretTest::Write(con, path); }),
 	                             "its secret is READ_ONLY"));
@@ -119,6 +120,7 @@ TEST_CASE("S3 READ_ONLY secrets leave paths of other secrets writable", "[httpfs
 	S3ReadOnlySecretTest::CreateSecret(con, "bucket_secret", "s3://refresh-bucket/", server, false);
 	S3ReadOnlySecretTest::CreateSecret(con, "catalog_secret", "s3://refresh-bucket/catalog/", server, true);
 
+	S3TestHelper::RequireQueryOk(con, "BEGIN TRANSACTION");
 	S3ReadOnlySecretTest::Write(con, "s3://refresh-bucket/writable/object.bin");
 	REQUIRE(server.UploadedObject() == "written");
 	REQUIRE(StringUtil::Contains(S3ReadOnlySecretTest::RequireError([&]() {
