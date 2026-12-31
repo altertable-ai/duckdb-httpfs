@@ -89,6 +89,8 @@ struct S3AuthConfig {
 
 	//! Authentication
 	S3AuthCredentials credentials;
+	//! The secret's READ_ONLY option
+	bool read_only = false;
 
 	//! Endpoint and URL behavior
 	string endpoint;
@@ -175,6 +177,11 @@ public:
 	const S3AuthRefreshIdentity &GetRefreshIdentity() const {
 		return refresh_identity;
 	}
+	bool IsReadOnly() const {
+		return read_only;
+	}
+	//! Throws when the secret is READ_ONLY, before anything is written to, removed from or uploaded to `path`
+	void CheckWritable(const string &path) const;
 	S3AuthParams WithRegion(string region) const;
 	bool operator==(const S3AuthParams &other) const;
 
@@ -184,6 +191,7 @@ private:
 
 	S3Provider provider;
 	S3AuthCredentials credentials;
+	bool read_only = false;
 	S3AuthURLParams url;
 	S3AuthRequestOptions request_options;
 	S3AuthRefreshIdentity refresh_identity;

@@ -581,6 +581,10 @@ S3RequestData S3RequestExecutor::CreateRequestData(EncryptionUtil &encryption_ut
 		                              S3Provider::GetVersionParameterName(version.GetType()));
 	}
 	result.display_url = S3Url::GetDisplayUrl(spec.url, result.auth_params);
+	if (operation_info.request_type != RequestType::GET_REQUEST &&
+	    operation_info.request_type != RequestType::HEAD_REQUEST) {
+		result.auth_params.CheckWritable(result.display_url);
+	}
 	auto query = spec.create_query ? spec.create_query(parsed_s3_url) : S3RequestQuery();
 	if (version.IsSet()) {
 		D_ASSERT(!spec.create_query);

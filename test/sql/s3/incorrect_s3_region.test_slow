@@ -15,6 +15,10 @@ SET s3_endpoint='s3.amazonaws.com';
 statement ok
 set enable_logging=true;
 
+# Overture only keeps its latest releases, so read the first bridge file of whichever ones are there
+statement ok
+SET VARIABLE overture_file = (SELECT file FROM glob('s3://overturemaps-us-west-2/bridgefiles/**/*.parquet') LIMIT 1);
+
 foreach s3_region us-east-1 us-west-2 us-west-2
 
 query I
@@ -23,7 +27,7 @@ SELECT COUNT(*) FROM (FROM glob('s3://overturemaps-us-west-2/**/*.parquet') LIMI
 10
 
 statement ok
-FROM parquet_scan('s3://overturemaps-us-west-2/bridgefiles/2025-03-19.0-beta.0/dataset=Esri Community Maps/theme=buildings/type=building/part-00000-947c2149-23db-4abc-a7ee-3a892aac90ff.c000.snappy.parquet') LIMIT 1;
+FROM parquet_scan(getvariable('overture_file')) LIMIT 1;
 
 statement ok
 SET s3_region='{s3_region}'
